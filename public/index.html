@@ -770,8 +770,8 @@
   </style>
 </head>
 <body>
-  <!-- Auth Screen -->
-  <section class="auth-screen" id="authScreen">
+  <!-- Auth Screen (shown only when Firebase is configured and user is signed out) -->
+  <section class="auth-screen" id="authScreen" hidden>
     <div class="auth-card">
       <div class="auth-logo" aria-hidden="true">₹</div>
       <h1>My Money Tracker</h1>
@@ -814,11 +814,13 @@
           </select>
         </div>
 
-        <div class="user-chip">
+        <div class="user-chip" id="userChip" hidden>
           <div class="user-avatar" id="userAvatar" aria-hidden="true">U</div>
           <span class="user-name" id="userName">Account</span>
           <button type="button" class="btn-signout" id="signOutBtn">Sign out</button>
         </div>
+
+        <span class="pill" id="storageBadge" hidden>Saved on this device</span>
       </div>
     </header>
 
@@ -881,7 +883,7 @@
         <div class="card-header">
           <div>
             <h2 class="card-title">Add Expense</h2>
-            <p class="card-subtitle">Synced to your account in real time</p>
+            <p class="card-subtitle" id="formSubtitle">Saved automatically</p>
           </div>
         </div>
 
@@ -921,7 +923,7 @@
           </div>
 
           <button type="submit" class="btn-primary" id="submitExpenseBtn">Add Expense</button>
-          <p class="form-note">Protected by Google Sign-In &amp; Firestore Security Rules.</p>
+          <p class="form-note" id="formNote">Everything stays private and saved automatically.</p>
         </form>
       </section>
 
@@ -945,27 +947,13 @@
   </div>
 
   <script type="module">
-    import { initializeApp } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js";
-    import {
-      getAuth,
-      GoogleAuthProvider,
-      onAuthStateChanged,
-      signInWithPopup,
-      signOut
-    } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js";
-    import {
-      getFirestore,
-      collection,
-      doc,
-      addDoc,
-      setDoc,
-      deleteDoc,
-      query,
-      where,
-      onSnapshot,
-      serverTimestamp
-    } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js";
     import { firebaseConfig, isFirebaseConfigured } from "./firebase-config.js";
+
+    const LOCAL_KEYS = {
+      expenses: "myMoneyTracker_expenses_v1",
+      budget: "myMoneyTracker_budget_v1",
+      currency: "myMoneyTracker_currency_v1"
+    };
 
     const CATEGORIES = [
       { id: "Food", short: "FD" },
@@ -986,6 +974,8 @@
     const authAlert = document.getElementById("authAlert");
     const syncBanner = document.getElementById("syncBanner");
 
+    const userChip = document.getElementById("userChip");
+    const storageBadge = document.getElementById("storageBadge");
     const userAvatar = document.getElementById("userAvatar");
     const userName = document.getElementById("userName");
     const signOutBtn = document.getElementById("signOutBtn");
@@ -1013,6 +1003,8 @@
     const barChart = document.getElementById("barChart");
 
     const expenseForm = document.getElementById("expenseForm");
+    const formSubtitle = document.getElementById("formSubtitle");
+    const formNote = document.getElementById("formNote");
     const formError = document.getElementById("formError");
     const amountInput = document.getElementById("amountInput");
     const categoryInput = document.getElementById("categoryInput");
@@ -1028,12 +1020,16 @@
     const toastMessage = document.getElementById("toastMessage");
     const toastUndo = document.getElementById("toastUndo");
 
+    const useFirebase = isFirebaseConfigured(firebaseConfig);
+    let fb = null;
+
     const state = {
       user: null,
+      allExpenses: [],
       expenses: [],
       budget: null,
       currency: "₹",
-      loadingExpenses: true
+      loadingExpenses: useFirebase
     };
 
     let unsubSettings = null;
@@ -1158,23 +1154,72 @@
       }
     }
 
-    // Check config before initializing Firebase
-    dateInput.value = getTodayString();
-
-    if (!isFirebaseConfigured(firebaseConfig)) {
-      googleSignInBtn.disabled = true;
-      showAuthAlert(
-        "Firebase is not configured yet. Open public/firebase-config.js and paste your project's firebaseConfig from Firebase Console → Project settings.",
-        true
-      );
-      throw new Error("Missing Firebase configuration in public/firebase-config.js");
+    // Local storage helpers (used when Firebase is not yet configured)
+    function readLocal(key) {
+      try { return window.localStorage.getItem(key); } catch { return null; }
     }
 
-    const app = initializeApp(firebaseConfig);
-    const auth = getAuth(app);
-    const db = getFirestore(app);
-    const googleProvider = new GoogleAuthProvider();
-    googleProvider.setCustomParameters({ prompt: "select_account" });
+    function writeLocal(key, value) {
+      try { window.localStorage.setItem(key, value); } catch {}
+    }
+
+    function makeLocalId() {
+      return Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
+    }
+
+    function syncLocalMonthView() {
+      const currentMonth = getCurrentMonthKey();
+      state.expenses = state.allExpenses.filter((e) => e.month === currentMonth);
+    }
+
+    function loadLocalState() {
+      const savedCurrency = readLocal(LOCAL_KEYS.currency);
+      if (savedCurrency && VALID_CURRENCIES.has(savedCurrency)) {
+        state.currency = savedCurrency;
+      }
+
+      const savedBudget = readLocal(LOCAL_KEYS.budget);
+      if (savedBudget !== null && savedBudget !== "") {
+        const parsedBudget = Number(savedBudget);
+        if (Number.isFinite(parsedBudget) && parsedBudget >= 0) {
+          state.budget = roundMoney(parsedBudget);
+          budgetInput.value = String(state.budget);
+        }
+      }
+
+      const savedExpenses = readLocal(LOCAL_KEYS.expenses);
+      if (savedExpenses) {
+        try {
+          const parsed = JSON.parse(savedExpenses);
+          if (Array.isArray(parsed)) {
+            state.allExpenses = parsed
+              .filter((item) =>
+                item &&
+                typeof item.id === "string" &&
+                Number.isFinite(Number(item.amount)) &&
+                Number(item.amount) > 0 &&
+                VALID_CATEGORIES.has(item.category) &&
+                typeof item.date === "string" &&
+                /^\d{4}-\d{2}-\d{2}$/.test(item.date)
+              )
+              .map((item) => ({
+                id: item.id,
+                amount: roundMoney(Number(item.amount)),
+                category: item.category,
+                note: typeof item.note === "string" ? item.note.slice(0, 80) : "",
+                date: item.date,
+                month: item.date.slice(0, 7),
+                createdAtMs: Number.isFinite(Number(item.createdAtMs)) ? Number(item.createdAtMs) : 0
+              }));
+          }
+        } catch {
+          state.allExpenses = [];
+        }
+      }
+      syncLocalMonthView();
+    }
+
+    dateInput.value = getTodayString();
 
     // Rendering
     function getMonthSummary() {
@@ -1451,13 +1496,14 @@
     }
 
     function attachListeners(uid) {
+      if (!fb) return;
       detachListeners();
       clearSyncError();
       state.loadingExpenses = true;
       renderAll();
 
-      const settingsRef = doc(db, "users", uid);
-      unsubSettings = onSnapshot(
+      const settingsRef = fb.doc(fb.db, "users", uid);
+      unsubSettings = fb.onSnapshot(
         settingsRef,
         (snap) => {
           if (snap.exists()) {
@@ -1481,12 +1527,12 @@
       );
 
       const currentMonth = getCurrentMonthKey();
-      const expensesQuery = query(
-        collection(db, "users", uid, "expenses"),
-        where("month", "==", currentMonth)
+      const expensesQuery = fb.query(
+        fb.collection(fb.db, "users", uid, "expenses"),
+        fb.where("month", "==", currentMonth)
       );
 
-      unsubExpenses = onSnapshot(
+      unsubExpenses = fb.onSnapshot(
         expensesQuery,
         (snapshot) => {
           state.loadingExpenses = false;
@@ -1515,11 +1561,16 @@
 
     // Actions
     async function saveUserSettings(patch) {
-      if (!state.user) return;
+      if (!useFirebase) {
+        if ("currency" in patch) writeLocal(LOCAL_KEYS.currency, patch.currency);
+        if ("budget" in patch) writeLocal(LOCAL_KEYS.budget, patch.budget === null ? "" : String(patch.budget));
+        return;
+      }
+      if (!state.user || !fb) return;
       try {
-        await setDoc(
-          doc(db, "users", state.user.uid),
-          { ...patch, updatedAt: serverTimestamp() },
+        await fb.setDoc(
+          fb.doc(fb.db, "users", state.user.uid),
+          { ...patch, updatedAt: fb.serverTimestamp() },
           { merge: true }
         );
       } catch (err) {
@@ -1530,7 +1581,7 @@
     async function handleAddExpense(event) {
       event.preventDefault();
       clearFormError();
-      if (!state.user) return;
+      if (useFirebase && (!state.user || !fb)) return;
 
       const amountVal = Number(amountInput.value);
       if (!Number.isFinite(amountVal) || amountVal <= 0) {
@@ -1552,15 +1603,30 @@
         category: categoryVal,
         note: noteInput.value.trim().slice(0, 80),
         date: dateVal,
-        month: dateVal.slice(0, 7),
-        createdAt: serverTimestamp()
+        month: dateVal.slice(0, 7)
       };
+
+      if (!useFirebase) {
+        state.allExpenses.push({ id: makeLocalId(), ...payload, createdAtMs: Date.now() });
+        writeLocal(LOCAL_KEYS.expenses, JSON.stringify(state.allExpenses));
+        syncLocalMonthView();
+        amountInput.value = "";
+        noteInput.value = "";
+        dateInput.value = getTodayString();
+        renderAll();
+        showToast(payload.month !== getCurrentMonthKey() ? "Saved under " + formatMonthTitle(payload.month) + "." : "Expense added!");
+        amountInput.focus();
+        return;
+      }
 
       submitExpenseBtn.disabled = true;
       submitExpenseBtn.textContent = "Saving...";
 
       try {
-        await addDoc(collection(db, "users", state.user.uid, "expenses"), payload);
+        await fb.addDoc(fb.collection(fb.db, "users", state.user.uid, "expenses"), {
+          ...payload,
+          createdAt: fb.serverTimestamp()
+        });
         amountInput.value = "";
         noteInput.value = "";
         dateInput.value = getTodayString();
@@ -1580,9 +1646,18 @@
     }
 
     async function handleDeleteExpense(exp) {
-      if (!state.user) return;
+      if (!useFirebase) {
+        state.allExpenses = state.allExpenses.filter((e) => e.id !== exp.id);
+        writeLocal(LOCAL_KEYS.expenses, JSON.stringify(state.allExpenses));
+        syncLocalMonthView();
+        lastDeleted = exp;
+        renderAll();
+        showToast("Expense deleted.", true);
+        return;
+      }
+      if (!state.user || !fb) return;
       try {
-        await deleteDoc(doc(db, "users", state.user.uid, "expenses", exp.id));
+        await fb.deleteDoc(fb.doc(fb.db, "users", state.user.uid, "expenses", exp.id));
         lastDeleted = exp;
         showToast("Expense deleted.", true);
       } catch (err) {
@@ -1592,10 +1667,11 @@
 
     // Event bindings
     googleSignInBtn.addEventListener("click", async () => {
+      if (!fb) return;
       clearAuthAlert();
       googleSignInBtn.disabled = true;
       try {
-        await signInWithPopup(auth, googleProvider);
+        await fb.signInWithPopup(fb.auth, fb.googleProvider);
       } catch (err) {
         showAuthAlert(friendlyAuthError(err));
       } finally {
@@ -1604,7 +1680,7 @@
     });
 
     signOutBtn.addEventListener("click", async () => {
-      await signOut(auth);
+      if (fb) await fb.signOut(fb.auth);
     });
 
     currencySelect.addEventListener("change", () => {
@@ -1625,6 +1701,10 @@
       }
       renderBudget(getMonthSummary().total);
 
+      if (!useFirebase) {
+        saveUserSettings({ budget: state.budget });
+        return;
+      }
       if (budgetSaveTimer) clearTimeout(budgetSaveTimer);
       budgetSaveTimer = setTimeout(() => {
         saveUserSettings({ budget: state.budget });
@@ -1634,43 +1714,107 @@
     expenseForm.addEventListener("submit", handleAddExpense);
 
     toastUndo.addEventListener("click", async () => {
-      if (!lastDeleted || !state.user) return;
+      if (!lastDeleted) return;
       const item = lastDeleted;
       lastDeleted = null;
       toast.classList.remove("show");
       if (toastTimer) clearTimeout(toastTimer);
 
+      if (!useFirebase) {
+        state.allExpenses.push(item);
+        writeLocal(LOCAL_KEYS.expenses, JSON.stringify(state.allExpenses));
+        syncLocalMonthView();
+        renderAll();
+        return;
+      }
+      if (!state.user || !fb) return;
       try {
-        await setDoc(doc(db, "users", state.user.uid, "expenses", item.id), {
+        await fb.setDoc(fb.doc(fb.db, "users", state.user.uid, "expenses", item.id), {
           amount: item.amount,
           category: item.category,
           note: item.note,
           date: item.date,
           month: item.month,
-          createdAt: serverTimestamp()
+          createdAt: fb.serverTimestamp()
         });
       } catch (err) {
         showSyncError("Could not restore expense: " + (err?.message || "Please try again."));
       }
     });
 
-    onAuthStateChanged(auth, (user) => {
-      state.user = user;
-      if (user) {
-        clearAuthAlert();
+    // Boot app
+    async function boot() {
+      if (!useFirebase) {
+        state.loadingExpenses = false;
         authScreen.hidden = true;
+        userChip.hidden = true;
+        storageBadge.hidden = false;
+        formSubtitle.textContent = "Saved automatically on this device";
+        formNote.textContent = "Everything stays private in your browser.";
         appShell.hidden = false;
-        renderUserChip(user);
-        attachListeners(user.uid);
-      } else {
-        detachListeners();
-        state.expenses = [];
-        state.budget = null;
-        state.currency = "₹";
-        budgetInput.value = "";
-        appShell.hidden = true;
-        authScreen.hidden = false;
+        loadLocalState();
+        renderAll();
+        return;
       }
+
+      authScreen.hidden = false;
+      storageBadge.hidden = true;
+      userChip.hidden = false;
+      formSubtitle.textContent = "Synced to your account in real time";
+      formNote.textContent = "Protected by Google Sign-In & Firestore Security Rules.";
+
+      const [appMod, authMod, fsMod] = await Promise.all([
+        import("https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js"),
+        import("https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js"),
+        import("https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js")
+      ]);
+
+      const app = appMod.initializeApp(firebaseConfig);
+      const auth = authMod.getAuth(app);
+      const db = fsMod.getFirestore(app);
+      const googleProvider = new authMod.GoogleAuthProvider();
+      googleProvider.setCustomParameters({ prompt: "select_account" });
+
+      fb = {
+        auth,
+        db,
+        googleProvider,
+        signInWithPopup: authMod.signInWithPopup,
+        signOut: authMod.signOut,
+        collection: fsMod.collection,
+        doc: fsMod.doc,
+        addDoc: fsMod.addDoc,
+        setDoc: fsMod.setDoc,
+        deleteDoc: fsMod.deleteDoc,
+        query: fsMod.query,
+        where: fsMod.where,
+        onSnapshot: fsMod.onSnapshot,
+        serverTimestamp: fsMod.serverTimestamp
+      };
+
+      authMod.onAuthStateChanged(auth, (user) => {
+        state.user = user;
+        if (user) {
+          clearAuthAlert();
+          authScreen.hidden = true;
+          appShell.hidden = false;
+          renderUserChip(user);
+          attachListeners(user.uid);
+        } else {
+          detachListeners();
+          state.expenses = [];
+          state.budget = null;
+          state.currency = "₹";
+          budgetInput.value = "";
+          appShell.hidden = true;
+          authScreen.hidden = false;
+        }
+      });
+    }
+
+    boot().catch((err) => {
+      authScreen.hidden = false;
+      showAuthAlert("Failed to initialize app: " + (err?.message || "Unknown error."));
     });
   </script>
 </body>
